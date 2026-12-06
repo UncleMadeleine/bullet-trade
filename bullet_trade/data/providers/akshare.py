@@ -1190,6 +1190,31 @@ class AkshareProvider(DataProvider):
             result_type="float",
         )
 
+    def _fetch_financial_indicators(self, code: str, start_year: int) -> pd.DataFrame:
+        """拉取单只股票的季度财务指标历史（新浪财务指标）。"""
+        ak = self._ensure_akshare()
+        raw = ak.stock_financial_analysis_indicator(
+            symbol=code, start_year=str(int(start_year))
+        )
+        return pd.DataFrame(raw)
+
+    def get_financial_indicators(
+        self, code: str, start_year: int = 2000
+    ) -> pd.DataFrame:
+        """获取单只股票的季度财务指标历史，供 FFS/质量因子使用。
+
+        返回 AKShare ``stock_financial_analysis_indicator`` 的原始列（中文列名），
+        由调用方按自己的因子口径归一化。结果走 provider 缓存。
+        """
+        symbol = self._to_ak_symbol(code).strip().zfill(6)
+        start = int(start_year)
+        return self._cache.cached_call(
+            "get_financial_indicators_v1",
+            {"code": symbol, "start_year": start},
+            lambda _: self._fetch_financial_indicators(symbol, start),
+            result_type="df",
+        )
+
     def _fetch_financial_snapshot(self, period: str) -> Dict[str, Dict[str, Any]]:
         """按报告期拉取全市场业绩报表及策略所需每股指标。"""
         ak = self._ensure_akshare()

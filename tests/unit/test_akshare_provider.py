@@ -276,6 +276,41 @@ class FakeAk:
             ]
         )
 
+    def stock_financial_analysis_indicator(
+        self, symbol: str, start_year: str
+    ) -> pd.DataFrame:
+        """返回两期财务指标（新浪列名）。"""
+        self.calls.append(
+            (
+                "stock_financial_analysis_indicator",
+                {"symbol": symbol, "start_year": start_year},
+            )
+        )
+        return pd.DataFrame(
+            [
+                {
+                    "日期": "2024-03-31",
+                    "净资产收益率(%)": 10.0,
+                    "流动资产周转率(次)": 1.2,
+                    "总资产周转率(次)": 0.5,
+                    "流动比率": 1.3,
+                    "长期负债比率(%)": 0.2,
+                    "资产负债率(%)": 0.4,
+                    "销售毛利率(%)": 0.3,
+                },
+                {
+                    "日期": "2023-03-31",
+                    "净资产收益率(%)": 8.0,
+                    "流动资产周转率(次)": 1.0,
+                    "总资产周转率(次)": 0.4,
+                    "流动比率": 1.2,
+                    "长期负债比率(%)": 0.3,
+                    "资产负债率(%)": 0.45,
+                    "销售毛利率(%)": 0.25,
+                },
+            ]
+        )
+
     def stock_zh_ah_spot_em(self) -> pd.DataFrame:
         """返回一行 AH 比价快照。"""
         self.calls.append(("stock_zh_ah_spot_em", {}))
@@ -592,6 +627,20 @@ def test_akshare_market_pb_series_returns_normalized_columns() -> None:
         "2024-03-31",
     ]
     assert series["middlePB"].tolist() == [2.1, 2.3, 2.2]
+
+
+@pytest.mark.unit
+def test_akshare_financial_indicators_returns_raw_periods() -> None:
+    """单股财务指标应保留新浪原始列，并按 6 位代码请求。"""
+    provider = _provider()
+
+    df = provider.get_financial_indicators("600000.XSHG", start_year=2023)
+
+    assert list(df["日期"]) == ["2024-03-31", "2023-03-31"]
+    ak = provider._ensure_akshare()
+    name, kwargs = ak.calls[-1]
+    assert name == "stock_financial_analysis_indicator"
+    assert kwargs == {"symbol": "600000", "start_year": "2023"}
 
 
 @pytest.mark.unit
