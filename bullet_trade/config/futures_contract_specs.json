@@ -1,9 +1,11 @@
 {
   "version": 1,
-  "description": "期货合约规格与保证金率的离线配置层。合约乘数与最小变动价位以合约代码为键解析，因为同一品种不同月份合约的报价单位可以不同；保证金率以品种为键并支持按生效日期分段。本文件的优先级低于策略显式注册与 set_option 覆盖，高于代码内置兜底。",
+  "description": "期货合约规格与保证金率的离线配置层。合约乘数与最小变动价位以合约代码为键解析，因为同一品种不同月份合约的报价单位可以不同；保证金率以品种为键并支持按生效日期分段。本文件的优先级低于策略显式注册与 set_option 覆盖，高于代码内置兜底。豆粕 M 的 8% 为回测占位费率，实盘或精细回测请用 set_option('futures_margin_rate.M', rate) 或 effective 分段覆盖为真实历史费率。",
   "margin_rate": {
     "default": null,
-    "by_product": {},
+    "by_product": {
+      "M": {"rate": 0.08, "effective": [{"start": "2000-01-01", "rate": 0.08}]}
+    },
     "schema": {
       "by_product.<PRODUCT>": "浮点数，或 {\"rate\": 浮点数, \"effective\": [{\"start\": \"YYYY-MM-DD\", \"rate\": 浮点数}]}",
       "effective": "按 start 升序匹配，取最后一个 start <= 交易日的分段；未命中时回落到 rate"

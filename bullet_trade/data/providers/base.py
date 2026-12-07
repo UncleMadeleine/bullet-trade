@@ -283,6 +283,17 @@ class DataProvider(ABC):
         """返回期货合约规格信息（可选实现）。"""
         raise NotImplementedError("当前数据源未实现 get_futures_info")
 
+    def get_futures_roll_yield(
+        self,
+        underlying_symbol: str,
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None,
+        count: Optional[int] = None,
+        df: bool = True,
+    ) -> Any:
+        """返回近远月展期收益率序列（可选实现）。"""
+        raise NotImplementedError("当前数据源未实现 get_futures_roll_yield")
+
     def get_billboard_list(
         self,
         stock_list: Optional[List[str]] = None,

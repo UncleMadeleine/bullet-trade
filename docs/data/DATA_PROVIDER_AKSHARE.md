@@ -33,8 +33,9 @@ print(df.head())
 - `000001.XSHE`、`600000.XSHG`
 - `000300.XSHG`（指数）
 - `510300.XSHG`（ETF）、`161725.XSHE`（LOF）
+- `M2509.XDCE`、`RB2410.XSGE` 等具体月份期货合约（伪合约 `88`/`99` 不可撮合）
 
-Provider 内部会转换为 AKShare 接口常用的 6 位代码。也兼容 `SH`/`SZ` 后缀和少量市场前缀。
+Provider 内部会转换为 AKShare 接口常用的代码；期货按裸合约代码调用新浪接口。也兼容 `SH`/`SZ` 后缀和少量市场前缀。
 
 ## 已支持能力
 
@@ -44,6 +45,9 @@ Provider 内部会转换为 AKShare 接口常用的 6 位代码。也兼容 `SH`
 | A 股分钟线 | `stock_zh_a_hist_min_em` | 支持 1/5/15/30/60 分钟，历史深度由东方财富决定 |
 | 指数行情 | `index_zh_a_hist` / `index_zh_a_hist_min_em` | 日线和分钟线 |
 | ETF/LOF 行情 | `fund_etf_hist_em` / `fund_lof_hist_em` 等 | 日线和分钟线 |
+| 期货合约行情 | `futures_zh_daily_sina` / `futures_zh_minute_sina` | 按具体合约代码取日线和分钟线；日线含 `hold`（持仓量）与 `settle`（结算价） |
+| 期货主力/合约列表 | `get_dominant_future()` / `get_future_contracts()` | 按目标日收盘持仓量排序，**不使用当日收盘后的排名做当日决策** |
+| 展期收益率 | `get_futures_roll_yield()` | 按交割月取最近两个活跃合约，`(近月收盘价 - 远月收盘价) / 近月收盘价`，返回 `roll_yield`/`near_by`/`deferred` 序列 |
 | 交易日 | `tool_trade_date_hist_sina` | 支持区间和 `count` |
 | 证券列表 | `stock_info_a_code_name`、`fund_etf_spot_em`、`fund_lof_spot_em`、`index_stock_info` | 仅当前快照 |
 | 指数成分 | `index_stock_cons_csindex`，失败回退 `index_stock_cons` | 仅最新成分 |
@@ -78,7 +82,7 @@ indicators = provider.get_financial_indicators("600000.XSHG", start_year=2020)  
 
 - `time`：统一转换为 `pandas.Timestamp` 索引。
 - `open`/`close`/`high`/`low`：原始价格。
-- `volume`：统一为 **股**（AKShare 成交量原始单位为手，Provider 已乘以 100）。
+- `volume`：股票统一为 **股**（AKShare 成交量原始单位为手，Provider 已乘以 100）；期货保持原始单位 **手**，不放大。
 - `money`：成交额，单位元。
 - `paused`：AKShare 不提供停牌标记，历史行情默认 `False`。
 - `high_limit`/`low_limit`：AKShare 不提供，返回 `0.0`，由上层规则在需要时兜底。
@@ -89,6 +93,25 @@ indicators = provider.get_financial_indicators("600000.XSHG", start_year=2020)  
 - `fq="pre"` 映射为 `qfq`，`fq="post"` 映射为 `hfq`，`fq="none"` 返回不复权数据。
 - AKShare 的前复权以接口最新价格为锚点，**不支持** `pre_factor_ref_date` 的按历史日期动态锚定。
 - 需要精确真实价格回测时，请使用 JQData、MiniQMT 或已验证的 Tushare。
+
+## 期货示例：豆粕近远月展期收益
+
+```python
+from bullet_trade.data.api import get_data_provider, get_futures_roll_yield
+
+set_data_provider("akshare")
+ry = get_futures_roll_yield("M", start_date="2025-01-01", end_date="2025-12-31")
+print(ry.tail())
+
+# 主力合约按持仓量判定；T 日收盘后取主力，用于 T+1 换月
+main = get_data_provider("akshare").get_dominant_future("M", date="2025-12-31")
+```
+
+注意：
+
+- `futures_roll_yield_bar` 等 AKShare 原生展期接口需要大商所行情，当前可能返回 HTTP 412（反爬）。本 provider 改为按合约逐个读新浪日线，用 `hold` 自行排序，绕开该限制。
+- 主力判定只看 `end_date` 及之前的数据；回测中应在收盘后调用，或显式把 `end_date` 设为上一交易日，避免前视偏差。
+- 豆粕合约乘数 10、最小变动价位 1 已在内置规格表；保证金率 8% 为配置占位值，请用 `set_option('futures_margin_rate.M', rate)` 或 `futures_contract_specs.json` 的 `effective` 分段覆盖为真实历史费率。
 
 ## 已知限制
 

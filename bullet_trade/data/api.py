@@ -3588,6 +3588,45 @@ def get_futures_info(
     return result if isinstance(result, dict) else {}
 
 
+def get_futures_roll_yield(
+    underlying_symbol: str,
+    start_date: Optional[Union[str, datetime]] = None,
+    end_date: Optional[Union[str, datetime]] = None,
+    count: Optional[int] = None,
+    df: bool = True,
+) -> Any:
+    """获取品种近远月展期收益率序列。
+
+    近月/远月按交割月排序（仅取当日有成交量与持仓量的合约），roll_yield = (近月收盘价 - 远月收盘价) / 近月收盘价。
+    回测中用 T 日收盘后的展期收益率决定 T+1 换月，避免把当日结果用于当日成交。
+    """
+    _ensure_auth()
+    resolved_start = _resolve_context_date(start_date, default_to_context=False)
+    resolved_end = _resolve_context_date(end_date, default_to_context=True)
+    resolved_end = _ensure_not_future_date(resolved_end, "get_futures_roll_yield.end_date")
+    if _should_avoid_future() and resolved_end and _current_context:
+        if (
+            resolved_end == _current_context.current_dt.date()
+            and _current_context.current_dt.time() < Time(15, 0)
+        ):
+            raise FutureDataError(
+                "avoid_future_data=True时，get_futures_roll_yield 只能在收盘后获取当日展期收益率"
+                f"，current_dt={_current_context.current_dt}"
+            )
+    try:
+        return _get_default_provider().get_futures_roll_yield(
+            underlying_symbol,
+            start_date=resolved_start,
+            end_date=resolved_end,
+            count=count,
+            df=df,
+        )
+    except Exception as e:
+        _raise_if_not_implemented(e)
+        log.error(f"获取展期收益率失败: {e}")
+        return pd.DataFrame() if df else {}
+
+
 def get_billboard_list(
     stock_list: Optional[List[str]] = None,
     start_date: Optional[Union[str, datetime]] = None,
@@ -3844,6 +3883,8 @@ __all__ = [
     "get_marginsec_stocks",
     "get_dominant_future",
     "get_future_contracts",
+    "get_futures_info",
+    "get_futures_roll_yield",
     "get_billboard_list",
     "get_locked_shares",
     "get_extras",

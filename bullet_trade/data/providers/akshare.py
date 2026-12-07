@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import logging
 import math
+import re
 from datetime import date as Date
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -70,6 +71,78 @@ _MINUTE_FREQUENCIES = {
 }
 _BARS_PER_DAY = {"1": 240, "5": 48, "15": 16, "30": 8, "60": 4}
 _INDEX_CODE_PREFIXES = ("000", "399", "899")
+# 期货代码后缀（与 core.security_id 的 canonical 后缀保持一致）
+_FUTURES_EXCHANGE_SUFFIXES = frozenset(
+    {"XSGE", "CCFX", "XDCE", "XZCE", "XINE", "GFEX", "XSHF"}
+)
+# 新浪主力合约列表中的交易所字段 -> canonical 后缀
+_SINA_EXCHANGE_TO_SUFFIX = {
+    "dce": "XDCE",
+    "czce": "XZCE",
+    "shfe": "XSGE",
+    "cffex": "CCFX",
+    "ine": "XINE",
+    "gfex": "GFEX",
+}
+# 新浪列表不可用时的常用品种兜底映射；新增品种应优先依赖 futures_display_main_sina()
+_FUTURES_PRODUCT_EXCHANGES = {
+    "M": "XDCE",
+    "Y": "XDCE",
+    "P": "XDCE",
+    "A": "XDCE",
+    "B": "XDCE",
+    "C": "XDCE",
+    "CS": "XDCE",
+    "I": "XDCE",
+    "J": "XDCE",
+    "JM": "XDCE",
+    "L": "XDCE",
+    "V": "XDCE",
+    "PP": "XDCE",
+    "EG": "XDCE",
+    "EB": "XDCE",
+    "PG": "XDCE",
+    "JD": "XDCE",
+    "LH": "XDCE",
+    "RM": "XZCE",
+    "MA": "XZCE",
+    "TA": "XZCE",
+    "SR": "XZCE",
+    "CF": "XZCE",
+    "OI": "XZCE",
+    "FG": "XZCE",
+    "SA": "XZCE",
+    "UR": "XZCE",
+    "RB": "XSGE",
+    "HC": "XSGE",
+    "CU": "XSGE",
+    "AL": "XSGE",
+    "ZN": "XSGE",
+    "PB": "XSGE",
+    "NI": "XSGE",
+    "SN": "XSGE",
+    "AU": "XSGE",
+    "AG": "XSGE",
+    "SC": "XINE",
+    "IF": "CCFX",
+    "IH": "CCFX",
+    "IC": "CCFX",
+    "IM": "CCFX",
+    "T": "CCFX",
+    "TF": "CCFX",
+    "TS": "CCFX",
+    "TL": "CCFX",
+}
+# 豆粕等大商所品种并非每月挂牌；列出实际存在的月份可少拉一半以上的历史。
+_FUTURES_PRODUCT_MONTHS = {
+    "M": (1, 3, 5, 7, 8, 9, 11, 12),
+    "Y": (1, 5, 9),
+    "P": (1, 5, 9),
+    "A": (1, 3, 5, 7, 9, 11),
+    "C": (1, 3, 5, 7, 9, 11),
+    "RM": (1, 3, 5, 7, 8, 9, 11, 12),
+    "RB": tuple(range(1, 13)),
+}
 _AH_PREMIUM_COLUMNS = ["day", "a_code", "h_code", "a_price", "h_price", "h_a_comp"]
 _HK_HOLD_COLUMNS = [
     "day",
@@ -208,9 +281,15 @@ class AkshareProvider(DataProvider):
 
     @classmethod
     def _infer_asset_kind(cls, security: str) -> str:
-        """按代码段推断 stock/etf/lof/index。"""
+        """按代码段推断 stock/etf/lof/index/futures。"""
         code = cls._to_ak_symbol(security).zfill(6)
         suffix = str(security).rsplit(".", 1)[-1].upper() if "." in str(security) else ""
+        if suffix in _FUTURES_EXCHANGE_SUFFIXES:
+            return "futures"
+        # 裸合约代码（如 M2509）也按期货处理，兼容未带后缀的调用。
+        symbol = cls._to_ak_symbol(security)
+        if cls._futures_product(symbol) and cls._is_contract_symbol(symbol):
+            return "futures"
         if suffix in {"XSHG", "SH"} and code.startswith("000"):
             return "index"
         if suffix in {"XSHE", "SZ"} and code.startswith("399"):
@@ -223,6 +302,55 @@ class AkshareProvider(DataProvider):
             return "lof"
         return "stock"
 
+    @staticmethod
+    def _futures_product(symbol: str) -> Optional[str]:
+        """从 M2509 / rb2410 / IF0 中提取品种代码。"""
+        matched = re.match(r"^([A-Za-z]{1,2})\d", str(symbol))
+        return matched.group(1).upper() if matched else None
+
+    @classmethod
+    def _is_contract_symbol(cls, symbol: str) -> bool:
+        """识别具体月份合约或连续合约代码（如 M2509、M0）。"""
+        text = str(symbol).upper()
+        return bool(re.fullmatch(r"[A-Z]{1,2}\d{1,4}", text))
+
+    def _futures_exchange_suffix(self, product: str) -> str:
+        """解析品种对应的 canonical 交易所后缀。
+
+        优先使用新浪主力合约列表给出的交易所；列表不可达时退回静态映射。
+        """
+        product = str(product).upper()
+        static_suffix = _FUTURES_PRODUCT_EXCHANGES.get(product, "")
+        ak = self._ensure_akshare()
+        getter = getattr(ak, "futures_display_main_sina", None)
+        if not callable(getter):
+            return static_suffix
+        try:
+            raw = self._cache.cached_call(
+                "futures_display_main_sina",
+                {},
+                lambda _: getter(),
+                result_type="df",
+            )
+            df = pd.DataFrame(raw)
+        except Exception as exc:
+            logger.debug("新浪主力合约列表不可用，使用静态品种映射: %s", exc)
+            return static_suffix
+        if df.empty or "symbol" not in df.columns or "exchange" not in df.columns:
+            return static_suffix
+        for symbol, exchange in zip(df["symbol"], df["exchange"]):
+            if str(symbol).upper().startswith(product) and str(exchange).lower() in _SINA_EXCHANGE_TO_SUFFIX:
+                return _SINA_EXCHANGE_TO_SUFFIX[str(exchange).lower()]
+        return static_suffix
+
+    def _canonical_futures_code(self, symbol: str, product: str) -> str:
+        """把裸合约代码补成带 canonical 后缀的聚宽代码。"""
+        code = str(symbol).upper()
+        if "." in code:
+            return code
+        suffix = self._futures_exchange_suffix(product)
+        return f"{code}.{suffix}" if suffix else code
+
     @classmethod
     def _infer_jq_security_type(cls, security: str) -> str:
         """把内部资产类别映射为聚宽证券类型。"""
@@ -231,6 +359,8 @@ class AkshareProvider(DataProvider):
             return "index"
         if kind in {"etf", "lof"}:
             return "fund"
+        if kind == "futures":
+            return "futures"
         return "stock"
 
     # ------------------------ 频率与日期 ------------------------
@@ -350,8 +480,13 @@ class AkshareProvider(DataProvider):
         *,
         fields: List[str],
         frequency: str,
+        volume_scale: float = 100.0,
     ) -> pd.DataFrame:
-        """把 akshare K 线返回值转换为 index=time 的聚宽字段表。"""
+        """把 akshare K 线返回值转换为 index=time 的聚宽字段表。
+
+        股票/ETF 的东方财富成交量单位是手，需换算为股；新浪期货的成交量与
+        持仓量本身就是手，期货调用方传 volume_scale=1 避免放大 100 倍。
+        """
         df = pd.DataFrame(raw)
         if df.empty:
             return pd.DataFrame()
@@ -373,8 +508,8 @@ class AkshareProvider(DataProvider):
                 df[field] = 0.0
             else:
                 df[field] = pd.to_numeric(df[field], errors="coerce").fillna(0.0)
-        # 东方财富成交量单位为手，统一换算为股。
-        df["volume"] = df["volume"] * 100.0
+        # 东方财富成交量单位为手，统一换算为股；期货数据按调用方指定倍率。
+        df["volume"] = df["volume"] * volume_scale
         if "pre_close" not in df.columns and "close" in df.columns:
             df["pre_close"] = df["close"].shift(1)
         if "avg" in fields:
@@ -412,7 +547,9 @@ class AkshareProvider(DataProvider):
                 period = self._resolve_minute_period(frequency)
                 start_text = self._format_minute(start_date)
                 end_text = self._format_minute(end_date)
-                if kind == "index":
+                if kind == "futures":
+                    raw = ak.futures_zh_minute_sina(symbol=symbol, period=period)
+                elif kind == "index":
                     raw = ak.index_zh_a_hist_min_em(
                         symbol=symbol,
                         period=period,
@@ -447,7 +584,9 @@ class AkshareProvider(DataProvider):
                 period = self._resolve_daily_period(frequency)
                 start_text = self._format_daily(start_date)
                 end_text = self._format_daily(end_date)
-                if kind == "index":
+                if kind == "futures":
+                    raw = ak.futures_zh_daily_sina(symbol=symbol)
+                elif kind == "index":
                     raw = ak.index_zh_a_hist(
                         symbol=symbol,
                         period=period,
@@ -480,7 +619,12 @@ class AkshareProvider(DataProvider):
                     )
         except Exception as exc:
             raise RuntimeError(f"AKShare 获取 {security} 行情失败: {exc}") from exc
-        frame = self._normalize_price_frame(raw, fields=fields, frequency=frequency)
+        frame = self._normalize_price_frame(
+            raw,
+            fields=fields,
+            frequency=frequency,
+            volume_scale=1.0 if kind == "futures" else 100.0,
+        )
         if frame.empty:
             return frame
         if intraday:
@@ -656,6 +800,193 @@ class AkshareProvider(DataProvider):
         if df or not isinstance(result, pd.DataFrame):
             return result
         return result.to_dict()
+
+    # ------------------------ 期货主力与展期 ------------------------
+    @staticmethod
+    def _empty_futures_daily() -> pd.DataFrame:
+        return pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume", "hold", "settle"]
+        )
+
+    def _call_futures_daily(self, symbol: str) -> pd.DataFrame:
+        """调用新浪单合约日线，保留 hold（持仓量）与 settle（结算价）。"""
+        ak = self._ensure_akshare()
+        raw = ak.futures_zh_daily_sina(symbol=str(symbol).upper())
+        df = pd.DataFrame(raw)
+        if df.empty:
+            return self._empty_futures_daily()
+        if "date" not in df.columns:
+            if isinstance(df.index, pd.DatetimeIndex):
+                df = df.reset_index().rename(columns={df.index.name or "index": "date"})
+            else:
+                return self._empty_futures_daily()
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df.dropna(subset=["date"], inplace=True)
+        for column in ("open", "high", "low", "close", "volume", "hold", "settle"):
+            if column not in df.columns:
+                df[column] = 0.0
+            df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0.0)
+        df = df.set_index("date").sort_index()
+        return df[list(self._empty_futures_daily().columns)]
+
+    def _fetch_futures_daily(self, symbol: str) -> pd.DataFrame:
+        """带缓存的单合约日线；新浪返回全历史，缓存按天过期。
+
+        未挂牌或已退市的合约新浪会直接抛错，按无数据处理，避免拖垮整个品种的
+        主力/展期计算；不做缓存写入，以便后续重试。
+        """
+        symbol = str(symbol).upper()
+        try:
+            return self._cache.cached_call(
+                "futures_zh_daily_sina",
+                {"symbol": symbol},
+                lambda _: self._call_futures_daily(symbol),
+                result_type="df",
+            )
+        except Exception as exc:
+            logger.debug("期货 %s 日线不可用，按无数据处理: %s", symbol, exc)
+            return self._empty_futures_daily()
+
+    @staticmethod
+    def _futures_candidate_symbols(
+        product: str, target: Union[str, datetime, Date]
+    ) -> List[str]:
+        """枚举目标日期前后可能挂牌的合约月份。"""
+        product = str(product).upper()
+        day = pd.Timestamp(target)
+        months = _FUTURES_PRODUCT_MONTHS.get(product) or tuple(range(1, 13))
+        return [
+            f"{product}{(year % 100):02d}{month:02d}"
+            for year in (day.year - 1, day.year, day.year + 1)
+            for month in months
+        ]
+
+    def _futures_daily_panel(
+        self, product: str, end_date: Union[str, datetime, Date]
+    ) -> pd.DataFrame:
+        """拼接品种各合约行情为长表（index=date，列 code/close/hold/volume）。
+
+        只使用 end_date 及之前的数据，避免主力判定看到未来数据。
+        """
+        target = pd.Timestamp(end_date)
+        frames: List[pd.DataFrame] = []
+        for symbol in self._futures_candidate_symbols(product, target):
+            df = self._fetch_futures_daily(symbol)
+            if df.empty:
+                continue
+            df = df[df.index <= target]
+            if df.empty:
+                continue
+            part = df[["close", "hold", "volume"]].copy()
+            part["code"] = symbol
+            frames.append(part)
+        if not frames:
+            return pd.DataFrame(columns=["close", "hold", "volume", "code"])
+        return pd.concat(frames)
+
+    @staticmethod
+    def _rank_futures_by_open_interest(group: pd.DataFrame) -> pd.DataFrame:
+        """按持仓量降序排列；持仓相同时按成交量、代码保持确定性。"""
+        return group.sort_values(
+            ["hold", "volume", "code"], ascending=[False, False, True]
+        )
+
+    def get_dominant_future(
+        self, underlying_symbol: str, date: Optional[Union[str, datetime]] = None
+    ) -> Any:
+        """按 T 日收盘持仓量判定主力合约，返回带交易所后缀的具体合约。"""
+        product = self._futures_product(str(underlying_symbol)) or str(underlying_symbol).upper()
+        target = pd.Timestamp(date) if date is not None else pd.Timestamp.now()
+        panel = self._futures_daily_panel(product, target)
+        if panel.empty:
+            return None
+        last = panel[panel.index == panel.index.max()]
+        active = last[last["hold"] > 0]
+        if active.empty:
+            active = last
+        if active.empty:
+            return None
+        ranked = self._rank_futures_by_open_interest(active)
+        symbol = str(ranked.iloc[0]["code"])
+        return self._canonical_futures_code(symbol, product)
+
+    def get_future_contracts(
+        self, underlying_symbol: str, date: Optional[Union[str, datetime]] = None
+    ) -> Any:
+        """返回目标日期仍有成交或持仓的合约列表。"""
+        product = self._futures_product(str(underlying_symbol)) or str(underlying_symbol).upper()
+        target = pd.Timestamp(date) if date is not None else pd.Timestamp.now()
+        panel = self._futures_daily_panel(product, target)
+        if panel.empty:
+            return []
+        last = panel[panel.index == panel.index.max()]
+        last = last[(last["hold"] > 0) | (last["volume"] > 0)]
+        codes = sorted(str(code) for code in last["code"])
+        return [self._canonical_futures_code(code, product) for code in codes]
+
+    def get_futures_roll_yield(
+        self,
+        underlying_symbol: str,
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None,
+        count: Optional[int] = None,
+        df: bool = True,
+    ) -> Any:
+        """近远月展期收益率序列。
+
+        近月/远月按交割月份排序，且只在当日有成交量与持仓量的合约中选择，
+        roll_yield = (近月收盘 - 远月收盘) / 近月收盘，正数代表近月更贵（backwardation）。
+        回测中若用 T 日信号决定 T+1 换月，请取 end_date <= T 日（或上一交易日）。
+        """
+        product = self._futures_product(str(underlying_symbol)) or str(underlying_symbol).upper()
+        start = pd.Timestamp(start_date) if start_date is not None else pd.Timestamp("2015-01-01")
+        end = pd.Timestamp(end_date) if end_date is not None else pd.Timestamp.now()
+        kwargs = {
+            "underlying_symbol": product,
+            "start_date": start,
+            "end_date": end,
+            "count": count,
+        }
+        empty = pd.DataFrame(columns=["roll_yield", "near_by", "deferred"])
+
+        def _fetch(_: Dict[str, Any]) -> pd.DataFrame:
+            panel = self._futures_daily_panel(product, end)
+            if panel.empty:
+                return empty
+            panel = panel[(panel.index >= start) & (panel.index <= end)]
+            rows: List[Dict[str, Any]] = []
+            for day, group in panel.groupby(level=0):
+                active = group[(group["hold"] > 0) & (group["volume"] > 0)]
+                if len(active) < 2:
+                    continue
+                # 合约代码里的年份+月份即交割月顺序，按代码升序取最近两个活跃合约
+                ordered = active.sort_values("code")
+                near, deferred = ordered.iloc[0], ordered.iloc[1]
+                near_close = float(near["close"])
+                if near_close <= 0:
+                    continue
+                deferred_close = float(deferred["close"])
+                rows.append(
+                    {
+                        "date": day,
+                        "roll_yield": (near_close - deferred_close) / near_close,
+                        "near_by": self._canonical_futures_code(str(near["code"]), product),
+                        "deferred": self._canonical_futures_code(str(deferred["code"]), product),
+                        "near_close": near_close,
+                        "deferred_close": deferred_close,
+                    }
+                )
+            if not rows:
+                return empty
+            result = pd.DataFrame(rows).set_index("date").sort_index()
+            if count is not None:
+                result = result.tail(int(count))
+            return result
+
+        result = self._cache.cached_call(
+            "futures_roll_yield", kwargs, _fetch, result_type="df"
+        )
+        return result if df else result.to_dict("index")
 
     # ------------------------ 交易日 ------------------------
     def _fetch_trade_days(
